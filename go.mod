@@ -7,7 +7,7 @@ toolchain go1.26.11
 require (
 	github.com/gofiber/fiber/v3 v3.7.0
 	github.com/google/uuid v1.6.0
-	github.com/nicolasbonnici/gorest v0.8.0-rc.1
+	github.com/nicolasbonnici/gorest v0.8.0
 	github.com/nicolasbonnici/gorest-ai v0.7.5
 	github.com/nicolasbonnici/gorest-taxonomy v0.7.5
 	github.com/schollz/progressbar/v3 v3.19.1
