@@ -4,6 +4,8 @@ import (
 	"net/url"
 	"strings"
 
+	gorestrouter "github.com/nicolasbonnici/gorest/router"
+
 	"github.com/gofiber/fiber/v3"
 	"github.com/nicolasbonnici/gorest/crud"
 	"github.com/nicolasbonnici/gorest/database"
@@ -30,7 +32,7 @@ type PostResource struct {
 	translationService *services.TranslationService
 }
 
-func RegisterPostRoutes(router fiber.Router, db database.Database, config *Config, authMiddleware fiber.Handler) *hooks.PostHooks {
+func RegisterPostRoutes(r fiber.Router, db database.Database, config *Config, authMiddleware fiber.Handler) *hooks.PostHooks {
 	rbacConfig := rbac.Config{
 		DefaultPolicy: rbac.DenyAll,
 		SuperuserRole: "admin",
@@ -49,8 +51,6 @@ func RegisterPostRoutes(router fiber.Router, db database.Database, config *Confi
 		panic("failed to create RBAC voter: " + err.Error())
 	}
 
-	loadRoles := createRoleLoader(db, rbacConfig.RoleHierarchy)
-
 	postHooks := hooks.NewPostHooks(db, voter)
 	res := &PostResource{
 		db:                 db,
@@ -61,23 +61,22 @@ func RegisterPostRoutes(router fiber.Router, db database.Database, config *Confi
 		translationService: services.NewTranslationService(db),
 	}
 
-	requireAuth := requireAuthenticated()
-	requireWriter := requireRole(rbacConfig.RoleHierarchy, rbacConfig.SuperuserRole, "writer")
-	requireWriterOrModerator := requireAnyRole(rbacConfig.RoleHierarchy, rbacConfig.SuperuserRole, "writer", "moderator")
-
-	if authMiddleware != nil {
-		router.Get("/posts", authMiddleware, res.List)
-		router.Get("/posts/:id", authMiddleware, res.Get)
-		router.Post("/posts", authMiddleware, loadRoles, requireAuth, requireWriter, res.Create)
-		router.Put("/posts/:id", authMiddleware, loadRoles, requireAuth, requireWriterOrModerator, res.Update)
-		router.Delete("/posts/:id", authMiddleware, loadRoles, requireAuth, requireWriter, res.Delete)
-	} else {
-		router.Get("/posts", res.List)
-		router.Get("/posts/:id", res.Get)
-		router.Post("/posts", loadRoles, requireAuth, requireWriter, res.Create)
-		router.Put("/posts/:id", loadRoles, requireAuth, requireWriterOrModerator, res.Update)
-		router.Delete("/posts/:id", loadRoles, requireAuth, requireWriter, res.Delete)
+	chains := rbac.ChainConfig{
+		AuthMiddleware: authMiddleware,
+		RoleHierarchy:  rbacConfig.RoleHierarchy,
+		SuperuserRole:  rbacConfig.SuperuserRole,
 	}
+	read := rbac.ReadChain(chains)
+	writers := chains
+	writers.WriteRoles = []string{"writer"}
+	editors := chains
+	editors.WriteRoles = []string{"writer", "moderator"}
+
+	gorestrouter.Mount(r.Get, "/posts", read, res.List)
+	gorestrouter.Mount(r.Get, "/posts/:id", read, res.Get)
+	gorestrouter.Mount(r.Post, "/posts", rbac.WriteChain(db, writers), res.Create)
+	gorestrouter.Mount(r.Put, "/posts/:id", rbac.WriteChain(db, editors), res.Update)
+	gorestrouter.Mount(r.Delete, "/posts/:id", rbac.WriteChain(db, writers), res.Delete)
 
 	return postHooks
 }
@@ -304,104 +303,4 @@ func (r *PostResource) Delete(c fiber.Ctx) error {
 	}
 
 	return c.SendStatus(fiber.StatusNoContent)
-}
-
-func createRoleLoader(db database.Database, hierarchy map[string][]string) fiber.Handler {
-	return func(c fiber.Ctx) error {
-		userID, ok := c.Locals("user_id").(string)
-		if !ok || userID == "" {
-			return c.Next()
-		}
-
-		qb := query.New(db.Dialect())
-		sql, args, err := qb.
-			Select("r.name").
-			From("user_roles").
-			As("ur").
-			JoinAs("roles", "r", query.ColEq("ur.role_id", "r.id")).
-			Where(query.Eq("ur.user_id", userID)).
-			Build()
-		if err != nil {
-			return c.Next()
-		}
-
-		rows, err := db.Query(c.Context(), sql, args...)
-		if err != nil {
-			return c.Next()
-		}
-		defer func() { _ = rows.Close() }()
-
-		var roles []string
-		for rows.Next() {
-			var role string
-			if err := rows.Scan(&role); err != nil {
-				continue
-			}
-			roles = append(roles, role)
-		}
-
-		if len(roles) > 0 {
-			c.Locals("user_roles", roles)
-			userCtx := c.Context()
-			userCtx = rbac.WithRoles(userCtx, roles)
-			c.SetContext(userCtx)
-		}
-
-		return c.Next()
-	}
-}
-
-func requireRole(hierarchy map[string][]string, superuserRole string, requiredRole string) fiber.Handler {
-	return func(c fiber.Ctx) error {
-		roles, ok := rbac.GetRoles(c.Context())
-		if !ok || len(roles) == 0 {
-			return response.SendError(c, fiber.StatusForbidden, "insufficient permissions")
-		}
-
-		// Check if user has superuser role
-		for _, role := range roles {
-			if role == superuserRole {
-				return c.Next()
-			}
-		}
-
-		// Check if user has required role (with hierarchy)
-		if rbac.HasRole(roles, requiredRole, hierarchy) {
-			return c.Next()
-		}
-
-		return response.SendError(c, fiber.StatusForbidden, "insufficient permissions")
-	}
-}
-
-func requireAuthenticated() fiber.Handler {
-	return func(c fiber.Ctx) error {
-		if uid, ok := c.Locals("user_id").(string); !ok || uid == "" {
-			return response.SendError(c, fiber.StatusUnauthorized, "authentication required")
-		}
-		return c.Next()
-	}
-}
-
-func requireAnyRole(hierarchy map[string][]string, superuserRole string, requiredRoles ...string) fiber.Handler {
-	return func(c fiber.Ctx) error {
-		roles, ok := rbac.GetRoles(c.Context())
-		if !ok || len(roles) == 0 {
-			return response.SendError(c, fiber.StatusForbidden, "insufficient permissions")
-		}
-
-		// Check if user has superuser role
-		for _, role := range roles {
-			if role == superuserRole {
-				return c.Next()
-			}
-		}
-
-		// Check if user has any of the required roles (with hierarchy)
-		if rbac.HasAnyRole(roles, requiredRoles, hierarchy) {
-			return c.Next()
-		}
-
-		return response.SendError(c, fiber.StatusForbidden, "insufficient permissions")
-	}
 }

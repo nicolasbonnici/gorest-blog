@@ -13,6 +13,7 @@ import (
 	auth "github.com/nicolasbonnici/gorest/auth"
 	"github.com/nicolasbonnici/gorest/crud"
 	"github.com/nicolasbonnici/gorest/database"
+	"github.com/nicolasbonnici/gorest/logger"
 	"github.com/nicolasbonnici/gorest/query"
 	"github.com/nicolasbonnici/gorest/rbac"
 
@@ -59,7 +60,7 @@ func (h *PostHooks) SetTaxonomyService(svc *taxonomy.TaxonomyService) {
 
 func (h *PostHooks) CreateHook(c fiber.Ctx, dto dtos.PostCreateDTO, model *models.Post) error {
 	if err := h.validateCreateDTO(dto); err != nil {
-		return fiber.NewError(400, err.Error())
+		return fiber.NewError(fiber.StatusBadRequest, err.Error())
 	}
 
 	if err := h.enrichCreateModel(c, model); err != nil {
@@ -67,7 +68,7 @@ func (h *PostHooks) CreateHook(c fiber.Ctx, dto dtos.PostCreateDTO, model *model
 	}
 
 	if err := normalizeVisual(model); err != nil {
-		return fiber.NewError(400, err.Error())
+		return fiber.NewError(fiber.StatusBadRequest, err.Error())
 	}
 
 	tempModel := *model
@@ -77,7 +78,7 @@ func (h *PostHooks) CreateHook(c fiber.Ctx, dto dtos.PostCreateDTO, model *model
 	tempModel.RemoteSource = nil
 
 	if err := h.voter.ValidateWrite(c.Context(), &tempModel); err != nil {
-		return fiber.NewError(403, fmt.Sprintf("insufficient permissions: %v", err))
+		return fiber.NewError(fiber.StatusForbidden, fmt.Sprintf("insufficient permissions: %v", err))
 	}
 
 	return nil
@@ -85,7 +86,7 @@ func (h *PostHooks) CreateHook(c fiber.Ctx, dto dtos.PostCreateDTO, model *model
 
 func (h *PostHooks) UpdateHook(c fiber.Ctx, dto dtos.PostUpdateDTO, model *models.Post) error {
 	if err := h.validateUpdateDTO(dto); err != nil {
-		return fiber.NewError(400, err.Error())
+		return fiber.NewError(fiber.StatusBadRequest, err.Error())
 	}
 
 	userID, hasUser := c.Locals("user_id").(string)
@@ -95,12 +96,12 @@ func (h *PostHooks) UpdateHook(c fiber.Ctx, dto dtos.PostUpdateDTO, model *model
 		isModerator := h.hasAnyRole(userRoles, []string{"moderator", "admin"})
 
 		if !isOwner && !isModerator {
-			return fiber.NewError(403, "insufficient permissions: you can only update your own posts")
+			return fiber.NewError(fiber.StatusForbidden, "insufficient permissions: you can only update your own posts")
 		}
 	}
 
 	if err := normalizeVisual(model); err != nil {
-		return fiber.NewError(400, err.Error())
+		return fiber.NewError(fiber.StatusBadRequest, err.Error())
 	}
 
 	tempModel := *model
@@ -113,7 +114,7 @@ func (h *PostHooks) UpdateHook(c fiber.Ctx, dto dtos.PostUpdateDTO, model *model
 	tempModel.RemoteSource = nil
 
 	if err := h.voter.ValidateWrite(c.Context(), &tempModel); err != nil {
-		return fiber.NewError(403, err.Error())
+		return fiber.NewError(fiber.StatusForbidden, err.Error())
 	}
 
 	return nil
@@ -122,13 +123,14 @@ func (h *PostHooks) UpdateHook(c fiber.Ctx, dto dtos.PostUpdateDTO, model *model
 func (h *PostHooks) DeleteHook(c fiber.Ctx, id any) error {
 	postID, ok := id.(string)
 	if !ok {
-		return fiber.NewError(400, "invalid post ID")
+		return fiber.NewError(fiber.StatusBadRequest, "invalid post ID")
 	}
 
 	ctx := c.Context()
 
 	if err := h.translationService.DeleteAllTranslations(ctx, postID); err != nil {
-		return fiber.NewError(500, "failed to delete translations: "+err.Error())
+		logger.Log.Error("Delete post translations failed", "post_id", postID, "error", err)
+		return fiber.NewError(fiber.StatusInternalServerError, "failed to delete translations")
 	}
 
 	return nil
@@ -174,7 +176,7 @@ func (h *PostHooks) GetAllHook(c fiber.Ctx, conditions *[]query.Condition, order
 	if slug := strings.TrimSpace(c.Query("category")); slug != "" {
 		ids, err := h.taxonomyService.GetResourceIDsByCategorySlug(ctx, PostResourceType, slug)
 		if err != nil {
-			return fiber.NewError(500, "failed to resolve category filter")
+			return fiber.NewError(fiber.StatusInternalServerError, "failed to resolve category filter")
 		}
 		*conditions = append(*conditions, postIDInCondition(ids))
 	}
@@ -182,7 +184,7 @@ func (h *PostHooks) GetAllHook(c fiber.Ctx, conditions *[]query.Condition, order
 	if slug := strings.TrimSpace(c.Query("tag")); slug != "" {
 		ids, err := h.taxonomyService.GetResourceIDsByTagSlug(ctx, PostResourceType, slug)
 		if err != nil {
-			return fiber.NewError(500, "failed to resolve tag filter")
+			return fiber.NewError(fiber.StatusInternalServerError, "failed to resolve tag filter")
 		}
 		*conditions = append(*conditions, postIDInCondition(ids))
 	}
@@ -225,13 +227,15 @@ func (h *PostHooks) AfterCreate(ctx context.Context, c fiber.Ctx, dto dtos.PostC
 
 	if err := h.translationService.CreateTranslations(ctx, model.ID, modelTranslations, userUUID); err != nil {
 		_ = h.rollbackPost(ctx, model.ID)
-		return fiber.NewError(500, "failed to create translations: "+err.Error())
+		logger.Log.Error("Create post translations failed", "post_id", model.ID, "error", err)
+		return fiber.NewError(fiber.StatusInternalServerError, "failed to create translations")
 	}
 
 	if err := h.metricsService.InitializeMetrics(ctx, model.ID); err != nil {
 		_ = h.translationService.DeleteAllTranslations(ctx, model.ID)
 		_ = h.rollbackPost(ctx, model.ID)
-		return fiber.NewError(500, "failed to initialize metrics: "+err.Error())
+		logger.Log.Error("Initialize post metrics failed", "post_id", model.ID, "error", err)
+		return fiber.NewError(fiber.StatusInternalServerError, "failed to initialize metrics")
 	}
 
 	if h.autoTranslator != nil {
@@ -258,7 +262,8 @@ func (h *PostHooks) AfterUpdate(ctx context.Context, c fiber.Ctx, dto dtos.PostU
 
 	for locale, translation := range modelTranslations {
 		if err := h.translationService.UpdateTranslation(ctx, model.ID, locale, translation.Title, translation.Content, userUUID); err != nil {
-			return fiber.NewError(500, "failed to update translation for locale "+locale+": "+err.Error())
+			logger.Log.Error("Update post translation failed", "post_id", model.ID, "locale", locale, "error", err)
+			return fiber.NewError(fiber.StatusInternalServerError, "failed to update translation for locale "+locale)
 		}
 	}
 
@@ -421,7 +426,7 @@ func (h *PostHooks) validateTranslation(locale string, translation *dtos.PostTra
 	}
 
 	if err := modelTranslation.Validate(); err != nil {
-		return errors.New("validation failed for locale " + locale + ": " + err.Error())
+		return fmt.Errorf("validation failed for locale %s: %w", locale, err)
 	}
 
 	translation.Title = modelTranslation.Title
