@@ -2,12 +2,8 @@ package blog
 
 import (
 	"github.com/gofiber/fiber/v3"
-	gorestconfig "github.com/nicolasbonnici/gorest/config"
 	"github.com/nicolasbonnici/gorest/database"
 	"github.com/nicolasbonnici/gorest/plugin"
-
-	"github.com/nicolasbonnici/gorest/auth/jwt"
-	authmiddleware "github.com/nicolasbonnici/gorest/auth/middleware"
 
 	ai "github.com/nicolasbonnici/gorest-ai"
 	taxonomy "github.com/nicolasbonnici/gorest-taxonomy"
@@ -16,6 +12,16 @@ import (
 	"github.com/nicolasbonnici/gorest-blog/hooks"
 	"github.com/nicolasbonnici/gorest-blog/migrations"
 	"github.com/nicolasbonnici/gorest-blog/models"
+)
+
+const modulePath = "github.com/nicolasbonnici/gorest-blog"
+
+var (
+	_ plugin.Plugin            = (*BlogPlugin)(nil)
+	_ plugin.EndpointSetup     = (*BlogPlugin)(nil)
+	_ plugin.ManifestProvider  = (*BlogPlugin)(nil)
+	_ plugin.MigrationProvider = (*BlogPlugin)(nil)
+	_ plugin.OpenAPIProvider   = (*BlogPlugin)(nil)
 )
 
 type BlogPlugin struct {
@@ -34,46 +40,33 @@ func (p *BlogPlugin) Name() string {
 	return "blog"
 }
 
-func (p *BlogPlugin) Initialize(config map[string]interface{}) error {
-	p.config = DefaultConfig()
-
-	if db, ok := config["database"].(database.Database); ok {
-		p.db = db
-		p.config.Database = db
+func (p *BlogPlugin) Manifest() plugin.Manifest {
+	return plugin.Manifest{
+		Version:      plugin.ModuleVersion(modulePath),
+		GoREST:       ">=0.8.0 <0.9.0",
+		Dependencies: []string{"translatable", "metrics", "taxonomy"},
+		WriteRoutes: []plugin.Route{
+			{Method: fiber.MethodPost, Path: "/posts"},
+			{Method: fiber.MethodPut, Path: "/posts/:id"},
+			{Method: fiber.MethodDelete, Path: "/posts/:id"},
+			{Method: fiber.MethodPost, Path: "/api/import/:engine"},
+		},
 	}
-
-	if paginationLimit, ok := config["pagination_limit"].(int); ok {
-		p.config.PaginationLimit = paginationLimit
-	}
-
-	if maxPaginationLimit, ok := config["max_pagination_limit"].(int); ok {
-		p.config.MaxPaginationLimit = maxPaginationLimit
-	}
-
-	if enableImporter, ok := config["enable_importer"].(bool); ok {
-		p.config.EnableImporter = enableImporter
-	}
-
-	if appCfg, ok := config["config"].(*gorestconfig.Config); ok && appCfg.Auth.Enabled && p.db != nil {
-		jwtSvc := jwt.NewService(appCfg.Auth.JWTSecret, appCfg.Auth.JWTTTL)
-		p.authMiddleware = authmiddleware.OptionalAuthMiddleware(jwtSvc, p.db)
-	}
-
-	if deps, ok := config[plugin.ConfigKeyDependencies].(map[string]plugin.Plugin); ok {
-		if taxPlugin, ok := deps["taxonomy"]; ok {
-			if provider, ok := taxPlugin.(taxonomy.ServiceProvider); ok {
-				p.taxonomyService = provider.GetService()
-			}
-		}
-	}
-
-	return nil
 }
 
-func (p *BlogPlugin) Handler() fiber.Handler {
-	return func(c fiber.Ctx) error {
-		return c.Next()
+func (p *BlogPlugin) Initialize(raw map[string]any) error {
+	cfg, env, err := plugin.DecodeConfig[Config](raw)
+	if err != nil {
+		return err
 	}
+	cfg.Database = env.DB
+	p.config, p.db = *cfg, env.DB
+	p.authMiddleware = env.AuthMiddleware()
+
+	if provider, ok := env.Deps["taxonomy"].(taxonomy.ServiceProvider); ok {
+		p.taxonomyService = provider.GetService()
+	}
+	return nil
 }
 
 func (p *BlogPlugin) SetupEndpoints(router fiber.Router) error {
@@ -94,16 +87,12 @@ func (p *BlogPlugin) SetAutoTranslator(at *ai.AutoTranslator) {
 	}
 }
 
-func (p *BlogPlugin) MigrationSource() interface{} {
+func (p *BlogPlugin) MigrationSource() any {
 	return migrations.GetMigrations()
 }
 
 func (p *BlogPlugin) MigrationDependencies() []string {
 	return []string{"translatable", "metrics"}
-}
-
-func (p *BlogPlugin) Dependencies() []string {
-	return []string{"translatable", "metrics", "taxonomy"}
 }
 
 func (p *BlogPlugin) GetOpenAPIResources() []plugin.OpenAPIResource {

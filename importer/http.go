@@ -6,6 +6,8 @@ import (
 	"log"
 	"time"
 
+	gorestrouter "github.com/nicolasbonnici/gorest/router"
+
 	"github.com/gofiber/fiber/v3"
 	"github.com/nicolasbonnici/gorest/database"
 
@@ -174,23 +176,6 @@ func handleListEngines() fiber.Handler {
 // supplied (for example when auth is disabled in a dev build) the routes are
 // mounted bare.
 func RegisterRoutes(router fiber.Router, db database.Database, guards ...fiber.Handler) {
-	// Fiber runs the first handler, then the variadic ones, in order. Guards
-	// must therefore run ahead of the final handler, so the first guard (if any)
-	// becomes the lead handler and the rest trail it with the real handler last.
-	importChain := chainFor(guards, handleImport(db))
-	enginesChain := chainFor(guards, handleListEngines())
-
-	router.Post("/api/import/:engine", importChain[0], importChain[1:]...)
-	router.Get("/api/import/engines", enginesChain[0], enginesChain[1:]...)
-}
-
-// chainFor builds an ordered handler chain of the guards followed by the final
-// handler, as a []any slice suitable for Fiber's variadic route registration.
-func chainFor(guards []fiber.Handler, final fiber.Handler) []any {
-	chain := make([]any, 0, len(guards)+1)
-	for _, g := range guards {
-		chain = append(chain, g)
-	}
-	chain = append(chain, final)
-	return chain
+	gorestrouter.Mount(router.Post, "/api/import/:engine", guards, handleImport(db))
+	gorestrouter.Mount(router.Get, "/api/import/engines", guards, handleListEngines())
 }
